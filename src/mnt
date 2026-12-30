@@ -1,0 +1,631 @@
+#!/bin/bash
+
+set -euo pipefail
+
+# blkid and losetup live in sbin, which may be missing from a user's PATH
+PATH="$PATH:/usr/sbin:/sbin"
+
+VERSION="0.1.0"
+STATE_FILE=".mnt.json"
+SCRIPT_NAME="$(basename "$0")"
+SUDO_PROMPT="mnt requires root privileges. Please enter your password: "
+TAR_EXT_RE='\.(tar|tgz|tbz2|txz|tar\.gz|tar\.bz2|tar\.xz)$'
+
+# The mountpoint this run created and has not yet recorded in the state file
+CREATED_MOUNTPOINT=""
+
+do_sudo() {
+  sudo -p "$SUDO_PROMPT" "$@"
+}
+
+mnt_help() {
+  cat <<EOF
+Usage:
+  $SCRIPT_NAME [source] [mount options]
+      Mount [source] in the current directory
+
+  $SCRIPT_NAME
+      List the mounts tracked in the current directory
+
+  $SCRIPT_NAME --unmount [source]
+  $SCRIPT_NAME -u [source]
+      Unmount what was mounted from [source] (the source as given to
+      $SCRIPT_NAME, or the mountpoint name), only if this script mounted it
+
+  $SCRIPT_NAME --version
+      Print the version
+
+Supported sources (the first that fits is used):
+  //server/share      SMB/CIFS share, also smb://...   -> ./share
+  sda1                block device /dev/sda1           -> ./sda1
+  /path/to/dir        directory (bind mount)           -> ./dir
+  backup.tar.gz       tar archive, also compressed     -> ./backup
+  disk.img            image with a partition table     -> ./disk_p1, ./disk_p2, ...
+  fs.img              filesystem image                 -> ./fs
+  remote:[path]       rclone remote                    -> ./remote
+  user@host[:path]    SSH host (sshfs)                 -> ./user@host
+
+Notes:
+  - Uses $STATE_FILE to track mounts and associated devices
+  - Automatically removes mountpoint if it was created
+EOF
+}
+
+umnt_help() {
+  cat <<EOF
+Usage:
+  $SCRIPT_NAME [source]
+      Unmount what was mounted from [source] (the source as given to mnt,
+      or the mountpoint name)
+
+Notes:
+  - Uses $STATE_FILE to track mounts and associated devices
+  - Automatically removes mountpoint if it was created
+EOF
+}
+
+# ---- State file: created by the first mount, removed with the last entry ----
+
+# record_state KEY TYPE DEVICE [BACKING_FILE]
+# "created" stays true if a stale entry for KEY had created the mountpoint.
+record_state() {
+  local key="$1" type="$2" device="$3" backing="${4:-}"
+
+  [[ -f "$STATE_FILE" ]] || echo "{}" > "$STATE_FILE"
+  jq --arg k "$key" --arg t "$type" --arg d "$device" --arg b "$backing" \
+     --arg m "$CREATED_MOUNTPOINT" \
+    '.[$k] = {type: $t, device: $d, created: ($m != "" or .[$k].created == true)}
+     | if $b != "" then .[$k].backing = $b else . end' \
+    "$STATE_FILE" > "$STATE_FILE.tmp" || return 1
+  mv "$STATE_FILE.tmp" "$STATE_FILE"
+  CREATED_MOUNTPOINT=""
+}
+
+remove_state() {
+  local key="$1"
+  jq --arg k "$key" 'del(.[$k])' "$STATE_FILE" > "$STATE_FILE.tmp" && mv "$STATE_FILE.tmp" "$STATE_FILE"
+
+  if [[ "$(jq 'length' "$STATE_FILE")" -eq 0 ]]; then
+    rm "$STATE_FILE"
+  fi
+}
+
+get_state_value() {
+  local key="$1" field="$2"
+  [[ -f "$STATE_FILE" ]] || return 0
+  jq -r --arg k "$key" --arg f "$field" \
+    '.[$k][$f] | if . == null then empty else tostring end' "$STATE_FILE"
+}
+
+has_state() {
+  local key="$1"
+  [[ -f "$STATE_FILE" ]] || return 1
+  jq -e --arg k "$key" '.[$k] != null' "$STATE_FILE" > /dev/null
+}
+
+print_tracked_mounts() {
+  [[ -f "$STATE_FILE" ]] || return 0
+
+  jq -r 'to_entries[] | [.key, .value.device, .value.type] | @tsv' "$STATE_FILE" | while IFS=$'\t' read -r name device type; do
+    mountpoint="$(realpath "./$name")"
+    entry=$(grep -F " $mountpoint " /proc/mounts || true)
+    if [[ -n "$entry" ]]; then
+      dev=$(echo "$entry" | awk '{print $1}')
+      fstype=$(echo "$entry" | awk '{print $3}')
+      opts=$(echo "$entry" | awk '{print $4}')
+      echo "$dev on $mountpoint type $fstype ($opts)"
+    else
+      echo "$device on $mountpoint (not currently mounted)"
+    fi
+  done
+}
+
+# ---- Mountpoints ----
+
+# Refuses a live mountpoint: a second mount would stack on it and hide the
+# first one from umnt.
+setup_mountpoint() {
+  local MOUNTPOINT="$1"
+  CREATED_MOUNTPOINT=""
+
+  if mountpoint -q "$MOUNTPOINT" 2>/dev/null; then
+    echo "Error: $MOUNTPOINT is already a mountpoint. Unmount it first (umnt $(basename -- "$MOUNTPOINT"))." >&2
+    return 1
+  fi
+  if [[ -d "$MOUNTPOINT" ]]; then
+    return 0
+  fi
+  if [[ -e "$MOUNTPOINT" ]]; then
+    echo "Error: cannot use $MOUNTPOINT as a mountpoint: it exists and is not a directory." >&2
+    return 1
+  fi
+  mkdir -p "$MOUNTPOINT" || return 1
+  CREATED_MOUNTPOINT="$MOUNTPOINT"
+}
+
+remove_created_mountpoint() {
+  if [[ -n "$CREATED_MOUNTPOINT" ]]; then
+    rmdir "$CREATED_MOUNTPOINT" 2>/dev/null || true
+    CREATED_MOUNTPOINT=""
+  fi
+}
+trap remove_created_mountpoint EXIT
+
+# ---- Source classification ----
+
+is_smb_source() {
+  [[ "$1" == //* || "$1" == smb://* ]]
+}
+
+is_rclone_remote() {
+  local NAME="$1" REMOTES
+  command -v rclone &> /dev/null || return 1
+  REMOTES=$(rclone listremotes 2>/dev/null) || return 1
+  grep -Fxq -- "$NAME:" <<< "$REMOTES"
+}
+
+strip_tar_ext() {
+  if [[ "$1" =~ $TAR_EXT_RE ]]; then
+    echo "${1%"${BASH_REMATCH[0]}"}"
+  else
+    echo "$1"
+  fi
+}
+
+# Prints tar, disk (has a partition table) or filesystem
+detect_file_type() {
+  local SOURCE="$1" FILE_OUTPUT PROBE
+
+  FILE_OUTPUT=$(file -b "$SOURCE" 2>/dev/null || true)
+  if grep -qi "tar archive\|gzip.*tar\|bzip2.*tar\|xz.*tar" <<< "$FILE_OUTPUT" ||
+     [[ "$SOURCE" =~ $TAR_EXT_RE ]]; then
+    echo "tar"
+    return 0
+  fi
+
+  if ! command -v blkid &> /dev/null; then
+    echo "Error: blkid (util-linux) is required to identify image files" >&2
+    return 1
+  fi
+
+  # blkid, not file(1)'s wording: a FAT image also starts with a "DOS/MBR boot sector"
+  PROBE=$(blkid -p -o export -- "$SOURCE" 2>/dev/null || true)
+  if grep -q '^PTTYPE=' <<< "$PROBE"; then
+    echo "disk"
+  elif grep -q '^TYPE=' <<< "$PROBE"; then
+    echo "filesystem"
+  else
+    echo "Error: '$SOURCE' does not appear to be a valid disk image, filesystem image, or tar archive" >&2
+    echo "File type detected: $FILE_OUTPUT" >&2
+    return 1
+  fi
+}
+
+# ---- Mount methods ----
+# Each returns non-zero if the mount did not happen. Check every command that
+# can fail: bash ignores `set -e` inside a function called from `if` or `||`.
+
+mount_device() {
+  local SOURCE="$1" MOUNTPOINT="$2" BASENAME="$3" OPTIONS="$4"
+
+  setup_mountpoint "$MOUNTPOINT" || return 1
+  echo "Mounting /dev/$SOURCE to $MOUNTPOINT"
+  if ! do_sudo mount $OPTIONS "/dev/$SOURCE" "$MOUNTPOINT"; then
+    echo "Failed to mount /dev/$SOURCE" >&2
+    return 1
+  fi
+  record_state "$BASENAME" "device" "/dev/$SOURCE"
+}
+
+# Prints the loop device attached to the image file
+attach_loop() {
+  local IMAGE="$1" LOOP_DEV
+
+  if ! LOOP_DEV=$(do_sudo losetup --find --show "$IMAGE") || [[ -z "$LOOP_DEV" ]]; then
+    echo "Failed to set up a loop device for $IMAGE" >&2
+    return 1
+  fi
+  echo "$LOOP_DEV"
+}
+
+mount_fs_image() {
+  local SOURCE="$1" MOUNTPOINT="$2" BASENAME="$3" OPTIONS="$4"
+  local ABS_SOURCE LOOP_DEV
+
+  ABS_SOURCE=$(realpath -- "$SOURCE") || return 1
+  setup_mountpoint "$MOUNTPOINT" || return 1
+  echo "Mounting $SOURCE as loop device to $MOUNTPOINT"
+  LOOP_DEV=$(attach_loop "$ABS_SOURCE") || return 1
+  if ! do_sudo mount $OPTIONS "$LOOP_DEV" "$MOUNTPOINT"; then
+    echo "Failed to mount $SOURCE" >&2
+    do_sudo losetup -d "$LOOP_DEV" || true
+    return 1
+  fi
+  record_state "$BASENAME" "loop" "$LOOP_DEV" "$ABS_SOURCE"
+}
+
+# Mounts each partition to ./BASENAME_pN
+mount_disk_image() {
+  local SOURCE="$1" BASENAME="$2" OPTIONS="$3"
+  local ABS_SOURCE LOOP_DEV PART NAME
+  local MOUNTED_ANY=false
+
+  ABS_SOURCE=$(realpath -- "$SOURCE") || return 1
+  echo "Mounting disk image $SOURCE with multiple partitions"
+  LOOP_DEV=$(attach_loop "$ABS_SOURCE") || return 1
+
+  # Make the kernel create the partition devices ${LOOP_DEV}pN
+  do_sudo partprobe "$LOOP_DEV" 2>/dev/null || true
+  sleep 1
+
+  for PART in "$LOOP_DEV"p*; do
+    [[ -e "$PART" ]] || continue
+    NAME="${BASENAME}_p${PART#"${LOOP_DEV}p"}"
+
+    setup_mountpoint "./$NAME" || continue
+    echo "Mounting partition $PART to ./$NAME"
+    if do_sudo mount $OPTIONS "$PART" "./$NAME" 2>/dev/null &&
+       record_state "$NAME" "disk_partition" "$LOOP_DEV" "$ABS_SOURCE"; then
+      MOUNTED_ANY=true
+    else
+      echo "Failed to mount partition $PART, skipping"
+      remove_created_mountpoint
+    fi
+  done
+
+  if ! $MOUNTED_ANY; then
+    echo "No partition of $SOURCE could be mounted" >&2
+    do_sudo losetup -d "$LOOP_DEV" || true
+    return 1
+  fi
+}
+
+mount_tar() {
+  local SOURCE="$1" MOUNTPOINT="$2" BASENAME="$3"
+
+  if ! command -v archivemount &> /dev/null; then
+    echo "Error: archivemount is required to mount tar files. Install it with: sudo apt install archivemount" >&2
+    return 1
+  fi
+
+  setup_mountpoint "$MOUNTPOINT" || return 1
+  echo "Mounting tar archive $SOURCE to $MOUNTPOINT using archivemount"
+  if ! archivemount "$SOURCE" "$MOUNTPOINT"; then
+    echo "Failed to mount tar archive $SOURCE" >&2
+    return 1
+  fi
+  record_state "$BASENAME" "tar" ""
+}
+
+mount_directory() {
+  local SOURCE="$1" MOUNTPOINT="$2" BASENAME="$3" OPTIONS="$4"
+  local ABS_SOURCE
+
+  ABS_SOURCE=$(realpath -- "$SOURCE") || return 1
+  setup_mountpoint "$MOUNTPOINT" || return 1
+  echo "Bind mounting directory $ABS_SOURCE to $MOUNTPOINT"
+  if ! do_sudo mount --bind $OPTIONS "$ABS_SOURCE" "$MOUNTPOINT"; then
+    echo "Failed to bind mount directory $ABS_SOURCE" >&2
+    return 1
+  fi
+  record_state "$BASENAME" "directory" "$ABS_SOURCE"
+}
+
+# An empty REMOTE_PATH mounts the remote home directory
+mount_ssh() {
+  local HOST="$1" REMOTE_PATH="$2" MOUNTPOINT="$3" BASENAME="$4" OPTIONS="$5"
+
+  echo "Testing SSH connection to: $HOST"
+  echo "Remote path: $REMOTE_PATH"
+  if ! ssh -o ConnectTimeout=5 "$HOST" true; then
+    echo "Error: Could not mount '$HOST': it is not a device, file, directory or rclone remote here, and SSH to it failed." >&2
+    return 1
+  fi
+
+  if ! command -v sshfs &> /dev/null; then
+    echo "Error: sshfs is required to mount SSH filesystems. Install it with:" >&2
+    echo "  sudo apt install sshfs" >&2
+    return 1
+  fi
+
+  setup_mountpoint "$MOUNTPOINT" || return 1
+  echo "Mounting SSHFS from $HOST:$REMOTE_PATH to $MOUNTPOINT"
+  if ! sshfs $OPTIONS "$HOST:$REMOTE_PATH" "$MOUNTPOINT"; then
+    echo "Failed to mount $HOST:$REMOTE_PATH via sshfs" >&2
+    return 1
+  fi
+  record_state "$BASENAME" "sshfs" ""
+}
+
+mount_smb() {
+  local SOURCE="$1" MOUNTPOINT="$2" BASENAME="$3" OPTIONS="$4"
+
+  if ! command -v mount.cifs &> /dev/null; then
+    echo "Error: cifs-utils is required to mount SMB shares. Install it with:" >&2
+    echo "  sudo apt install cifs-utils" >&2
+    return 1
+  fi
+
+  # UNC form: //server/share[/subpath]
+  local UNC="${SOURCE#smb:}"
+  [[ "$UNC" == //* ]] || UNC="//$UNC"
+  local REST="${UNC#//}"
+  local SERVER="${REST%%/*}"
+
+  local OPT_LIST
+  OPT_LIST="uid=$(id -u),gid=$(id -g),iocharset=utf8,file_mode=0644,dir_mode=0755"
+
+  # Without credentials on the command line, use the per-server file if any
+  local CRED_FILE="$HOME/.config/mnt/credentials/$SERVER.cred"
+  if [[ "$OPTIONS" != *credentials=* && "$OPTIONS" != *username=* && "$OPTIONS" != *user=* ]]; then
+    if [[ -f "$CRED_FILE" ]]; then
+      OPT_LIST="$OPT_LIST,credentials=$CRED_FILE"
+    else
+      echo "Note: no credentials supplied and no cred file at $CRED_FILE." >&2
+      echo "      Pass '-o username=USER' (you'll be prompted for a password)," >&2
+      echo "      or create the cred file (see README)." >&2
+    fi
+  fi
+
+  setup_mountpoint "$MOUNTPOINT" || return 1
+  echo "Mounting SMB share $UNC to $MOUNTPOINT"
+
+  # User-supplied -o options come last, so they win on conflicts
+  if ! do_sudo mount -t cifs -o "$OPT_LIST" $OPTIONS "$UNC" "$MOUNTPOINT"; then
+    echo "Failed to mount SMB share $UNC" >&2
+    return 1
+  fi
+  record_state "$BASENAME" "smb" "$UNC"
+}
+
+# Translates mount options, one per output line: "ro" becomes --read-only,
+# other -o entries go to FUSE, any other argument is passed to rclone as given.
+rclone_options() {
+  local ARG LIST OPT
+  local AFTER_O=false
+
+  for ARG in "$@"; do
+    if [[ "$ARG" == "-o" ]]; then
+      AFTER_O=true
+    elif $AFTER_O || [[ "$ARG" == -o* ]]; then
+      AFTER_O=false
+      LIST="${ARG#-o}"
+      for OPT in ${LIST//,/ }; do
+        if [[ "$OPT" == "ro" ]]; then
+          echo "--read-only"
+        else
+          printf '%s\n' "-o" "$OPT"
+        fi
+      done
+    else
+      printf '%s\n' "$ARG"
+    fi
+  done
+}
+
+mount_rclone() {
+  local REMOTE_NAME="$1" REMOTE_PATH="$2" MOUNTPOINT="$3" BASENAME="$4" OPTIONS="$5"
+  local RCLONE_OPTS=()
+
+  mapfile -t RCLONE_OPTS < <(rclone_options $OPTIONS)
+
+  setup_mountpoint "$MOUNTPOINT" || return 1
+  echo "Mounting rclone remote $REMOTE_NAME:$REMOTE_PATH to $MOUNTPOINT"
+  if ! rclone mount "$REMOTE_NAME:$REMOTE_PATH" "$MOUNTPOINT" "${RCLONE_OPTS[@]}" --daemon; then
+    echo "Failed to mount rclone remote $REMOTE_NAME:$REMOTE_PATH" >&2
+    return 1
+  fi
+  record_state "$BASENAME" "rclone" ""
+}
+
+# ---- Mount ----
+
+# Picks the one method that fits the source. A method that applies but fails
+# is final: a file that fails to mount is not then tried as an SSH host.
+do_mount() {
+  local SOURCE="$1"
+  shift
+  local OPTIONS="$*"
+  local BASENAME
+  BASENAME="$(basename -- "$SOURCE")"
+  local MOUNTPOINT="./$BASENAME"
+
+  if is_smb_source "$SOURCE"; then
+    mount_smb "$SOURCE" "$MOUNTPOINT" "$BASENAME" "$OPTIONS"
+    return
+  fi
+
+  if [[ -b "/dev/$SOURCE" ]]; then
+    mount_device "$SOURCE" "$MOUNTPOINT" "$BASENAME" "$OPTIONS"
+    return
+  fi
+
+  # A directory that is its own mountpoint is a leftover (e.g. of an sshfs
+  # mount that dropped), not something to bind onto itself: treat as remote.
+  if [[ -d "$SOURCE" && "$(realpath "$SOURCE")" != "$(realpath -m "$MOUNTPOINT")" ]]; then
+    mount_directory "$SOURCE" "$MOUNTPOINT" "$BASENAME" "$OPTIONS"
+    return
+  fi
+
+  if [[ -f "$SOURCE" ]]; then
+    local FILE_TYPE
+    FILE_TYPE=$(detect_file_type "$SOURCE") || return 1
+
+    case "$FILE_TYPE" in
+      tar)
+        BASENAME="$(strip_tar_ext "$BASENAME")"
+        mount_tar "$SOURCE" "./$BASENAME" "$BASENAME"
+        ;;
+      disk)
+        mount_disk_image "$SOURCE" "${BASENAME%.*}" "$OPTIONS"
+        ;;
+      filesystem)
+        BASENAME="${BASENAME%.*}"
+        mount_fs_image "$SOURCE" "./$BASENAME" "$BASENAME" "$OPTIONS"
+        ;;
+    esac
+    return
+  fi
+
+  # "name:[path]" is an rclone remote if one is configured under that name,
+  # otherwise an SSH host. Both mount at ./name.
+  if [[ "$SOURCE" =~ ^([^:]+):(.*)$ ]]; then
+    local REMOTE_NAME="${BASH_REMATCH[1]}"
+    local REMOTE_PATH="${BASH_REMATCH[2]}"
+
+    if is_rclone_remote "$REMOTE_NAME"; then
+      mount_rclone "$REMOTE_NAME" "${REMOTE_PATH:-/}" "./$REMOTE_NAME" "$REMOTE_NAME" "$OPTIONS"
+    else
+      mount_ssh "$REMOTE_NAME" "$REMOTE_PATH" "./$REMOTE_NAME" "$REMOTE_NAME" "$OPTIONS"
+    fi
+    return
+  fi
+
+  mount_ssh "$SOURCE" "" "$MOUNTPOINT" "$BASENAME" "$OPTIONS"
+}
+
+# ---- Unmount ----
+
+# Prints the state keys SOURCE refers to: a mountpoint name, or the name
+# do_mount derives from a source (remote name, file name without extension,
+# the partitions of a disk image).
+resolve_state_keys() {
+  local SOURCE="$1" BASENAME CANDIDATE PARTITIONS
+  local CANDIDATES=()
+
+  [[ -f "$STATE_FILE" ]] || return 0
+
+  BASENAME="$(basename -- "$SOURCE")"
+  if ! is_smb_source "$SOURCE" && [[ "$SOURCE" =~ ^([^:]+): ]]; then
+    CANDIDATES+=("${BASH_REMATCH[1]}")
+  fi
+  CANDIDATES+=("$BASENAME" "$(strip_tar_ext "$BASENAME")" "${BASENAME%.*}")
+
+  for CANDIDATE in "${CANDIDATES[@]}"; do
+    if has_state "$CANDIDATE"; then
+      echo "$CANDIDATE"
+      return 0
+    fi
+  done
+
+  for CANDIDATE in "${CANDIDATES[@]}"; do
+    PARTITIONS=$(jq -r --arg p "${CANDIDATE}_p" \
+      'to_entries[]
+       | select(.value.type == "disk_partition")
+       | .key
+       | select(startswith($p) and (ltrimstr($p) | test("^[0-9]+$")))' "$STATE_FILE")
+    if [[ -n "$PARTITIONS" ]]; then
+      echo "$PARTITIONS"
+      return 0
+    fi
+  done
+}
+
+# The partitions of a disk image share one loop device
+is_last_partition_on() {
+  local DEV="$1" COUNT
+  COUNT=$(jq --arg d "$DEV" \
+    '[.[] | select(.type == "disk_partition" and .device == $d)] | length' "$STATE_FILE")
+  [[ "$COUNT" -eq 1 ]]
+}
+
+# State outlives a reboot, after which /dev/loopN may belong to something
+# else: DEV is ours only while attached to the recorded backing file. Entries
+# without one count as ours only if their mount was still in place.
+loop_is_ours() {
+  local DEV="$1" BACKING="$2" WAS_MOUNTED="$3"
+  local ATTACHED_FILE="/sys/block/${DEV#/dev/}/loop/backing_file"
+
+  [[ -r "$ATTACHED_FILE" ]] || return 1
+  if [[ -n "$BACKING" ]]; then
+    [[ "$(< "$ATTACHED_FILE")" == "$BACKING" ]]
+  else
+    $WAS_MOUNTED
+  fi
+}
+
+unmount_entry() {
+  local KEY="$1"
+  local MOUNTPOINT="./$KEY"
+  local TYPE DEV BACKING CREATED
+  local WAS_MOUNTED=false
+
+  TYPE=$(get_state_value "$KEY" "type")
+  DEV=$(get_state_value "$KEY" "device")
+  BACKING=$(get_state_value "$KEY" "backing")
+  CREATED=$(get_state_value "$KEY" "created")
+
+  if mountpoint -q "$MOUNTPOINT"; then
+    WAS_MOUNTED=true
+    echo "Unmounting $MOUNTPOINT"
+    if ! fusermount -u "$MOUNTPOINT" 2>/dev/null && ! do_sudo umount "$MOUNTPOINT"; then
+      echo "Error: failed to unmount $MOUNTPOINT" >&2
+      return 1
+    fi
+  fi
+
+  if [[ "$TYPE" == "loop" ]] || { [[ "$TYPE" == "disk_partition" ]] && is_last_partition_on "$DEV"; }; then
+    if loop_is_ours "$DEV" "$BACKING" "$WAS_MOUNTED"; then
+      echo "Detaching loop device $DEV"
+      do_sudo losetup -d "$DEV" || return 1
+    else
+      echo "Not detaching $DEV: it is no longer the loop device of this mount."
+    fi
+  fi
+
+  remove_state "$KEY"
+
+  # Entries from before "created" was recorded count as created
+  if [[ "$CREATED" != "false" ]]; then
+    rmdir "$MOUNTPOINT" 2>/dev/null || true
+  fi
+}
+
+do_unmount() {
+  local SOURCE="$1" KEY
+  local KEYS=()
+
+  mapfile -t KEYS < <(resolve_state_keys "$SOURCE")
+  if [[ ${#KEYS[@]} -eq 0 ]]; then
+    echo "Error: '$SOURCE' was not mounted by this script. Aborting." >&2
+    exit 1
+  fi
+
+  for KEY in "${KEYS[@]}"; do
+    unmount_entry "$KEY" || exit 1
+  done
+}
+
+# ---- Entrypoint ----
+
+if [[ "${1:-}" == "-V" || "${1:-}" == "--version" ]]; then
+  echo "mnt $VERSION"
+  exit 0
+fi
+
+if [[ "$SCRIPT_NAME" == "umnt" ]]; then
+  if [[ $# -eq 0 ]]; then
+    echo "Error: umnt requires a source name." >&2
+    exit 1
+  elif [[ "$1" == "-h" || "$1" == "--help" ]]; then
+    umnt_help
+    exit 0
+  fi
+  do_unmount "$1"
+  exit 0
+fi
+
+if [[ $# -eq 0 ]]; then
+  print_tracked_mounts
+elif [[ "$1" == "-h" || "$1" == "--help" ]]; then
+  mnt_help
+elif [[ "$1" == "--unmount" || "$1" == "-u" ]]; then
+  shift
+  if [[ $# -eq 0 ]]; then
+    echo "Error: --unmount requires a source name." >&2
+    exit 1
+  fi
+  do_unmount "$1"
+else
+  do_mount "$@"
+fi

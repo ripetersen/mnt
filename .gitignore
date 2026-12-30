@@ -1,0 +1,6 @@
+# State written by mnt itself
+.mnt.json
+.mnt.json.tmp
+
+# Large images and archives for trying things out by hand
+/samples/

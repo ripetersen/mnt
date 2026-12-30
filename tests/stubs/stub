@@ -1,0 +1,24 @@
+#!/bin/sh
+# Stands in for sudo, ssh, sshfs, rclone, archivemount, mount.cifs and curl,
+# which are symlinks to this file, so the tests never mount anything.
+#
+# Logs each call to $STUB_LOG as "name args...". A call whose log line matches
+# the regex $STUB_FAIL exits 1.
+
+name="$(basename "$0")"
+if [ "$name" = "sudo" ] && [ "$1" = "-p" ]; then
+  shift 2
+fi
+
+line="$name $*"
+echo "$line" >> "$STUB_LOG"
+
+if [ -n "${STUB_FAIL:-}" ] && echo "$line" | grep -qE -- "$STUB_FAIL"; then
+  exit 1
+fi
+
+case "$line" in
+  "sudo losetup --find --show "*) echo "${STUB_LOOP_DEV:-/dev/loop99}" ;;
+  "rclone listremotes") echo "gdrive:" ;;
+  "curl -fsSL "*) cp "$STUB_CURL_SOURCE" "$4" ;;
+esac
