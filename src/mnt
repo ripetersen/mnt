@@ -206,11 +206,12 @@ detect_file_type() {
 # can fail: bash ignores `set -e` inside a function called from `if` or `||`.
 
 mount_device() {
-  local SOURCE="$1" MOUNTPOINT="$2" BASENAME="$3" OPTIONS="$4"
+  local SOURCE="$1" MOUNTPOINT="$2" BASENAME="$3"
+  local OPTIONS=("${@:4}")
 
   setup_mountpoint "$MOUNTPOINT" || return 1
   echo "Mounting /dev/$SOURCE to $MOUNTPOINT"
-  if ! do_sudo mount $OPTIONS "/dev/$SOURCE" "$MOUNTPOINT"; then
+  if ! do_sudo mount "${OPTIONS[@]}" "/dev/$SOURCE" "$MOUNTPOINT"; then
     echo "Failed to mount /dev/$SOURCE" >&2
     return 1
   fi
@@ -229,14 +230,15 @@ attach_loop() {
 }
 
 mount_fs_image() {
-  local SOURCE="$1" MOUNTPOINT="$2" BASENAME="$3" OPTIONS="$4"
+  local SOURCE="$1" MOUNTPOINT="$2" BASENAME="$3"
+  local OPTIONS=("${@:4}")
   local ABS_SOURCE LOOP_DEV
 
   ABS_SOURCE=$(realpath -- "$SOURCE") || return 1
   setup_mountpoint "$MOUNTPOINT" || return 1
   echo "Mounting $SOURCE as loop device to $MOUNTPOINT"
   LOOP_DEV=$(attach_loop "$ABS_SOURCE") || return 1
-  if ! do_sudo mount $OPTIONS "$LOOP_DEV" "$MOUNTPOINT"; then
+  if ! do_sudo mount "${OPTIONS[@]}" "$LOOP_DEV" "$MOUNTPOINT"; then
     echo "Failed to mount $SOURCE" >&2
     do_sudo losetup -d "$LOOP_DEV" || true
     return 1
@@ -246,7 +248,8 @@ mount_fs_image() {
 
 # Mounts each partition to ./BASENAME_pN
 mount_disk_image() {
-  local SOURCE="$1" BASENAME="$2" OPTIONS="$3"
+  local SOURCE="$1" BASENAME="$2"
+  local OPTIONS=("${@:3}")
   local ABS_SOURCE LOOP_DEV PART NAME
   local MOUNTED_ANY=false
 
@@ -264,7 +267,7 @@ mount_disk_image() {
 
     setup_mountpoint "./$NAME" || continue
     echo "Mounting partition $PART to ./$NAME"
-    if do_sudo mount $OPTIONS "$PART" "./$NAME" 2>/dev/null &&
+    if do_sudo mount "${OPTIONS[@]}" "$PART" "./$NAME" 2>/dev/null &&
        record_state "$NAME" "disk_partition" "$LOOP_DEV" "$ABS_SOURCE"; then
       MOUNTED_ANY=true
     else
@@ -298,13 +301,14 @@ mount_tar() {
 }
 
 mount_directory() {
-  local SOURCE="$1" MOUNTPOINT="$2" BASENAME="$3" OPTIONS="$4"
+  local SOURCE="$1" MOUNTPOINT="$2" BASENAME="$3"
+  local OPTIONS=("${@:4}")
   local ABS_SOURCE
 
   ABS_SOURCE=$(realpath -- "$SOURCE") || return 1
   setup_mountpoint "$MOUNTPOINT" || return 1
   echo "Bind mounting directory $ABS_SOURCE to $MOUNTPOINT"
-  if ! do_sudo mount --bind $OPTIONS "$ABS_SOURCE" "$MOUNTPOINT"; then
+  if ! do_sudo mount --bind "${OPTIONS[@]}" "$ABS_SOURCE" "$MOUNTPOINT"; then
     echo "Failed to bind mount directory $ABS_SOURCE" >&2
     return 1
   fi
@@ -313,7 +317,8 @@ mount_directory() {
 
 # An empty REMOTE_PATH mounts the remote home directory
 mount_ssh() {
-  local HOST="$1" REMOTE_PATH="$2" MOUNTPOINT="$3" BASENAME="$4" OPTIONS="$5"
+  local HOST="$1" REMOTE_PATH="$2" MOUNTPOINT="$3" BASENAME="$4"
+  local OPTIONS=("${@:5}")
 
   echo "Testing SSH connection to: $HOST"
   echo "Remote path: $REMOTE_PATH"
@@ -330,7 +335,7 @@ mount_ssh() {
 
   setup_mountpoint "$MOUNTPOINT" || return 1
   echo "Mounting SSHFS from $HOST:$REMOTE_PATH to $MOUNTPOINT"
-  if ! sshfs $OPTIONS "$HOST:$REMOTE_PATH" "$MOUNTPOINT"; then
+  if ! sshfs "${OPTIONS[@]}" "$HOST:$REMOTE_PATH" "$MOUNTPOINT"; then
     echo "Failed to mount $HOST:$REMOTE_PATH via sshfs" >&2
     return 1
   fi
@@ -338,7 +343,8 @@ mount_ssh() {
 }
 
 mount_smb() {
-  local SOURCE="$1" MOUNTPOINT="$2" BASENAME="$3" OPTIONS="$4"
+  local SOURCE="$1" MOUNTPOINT="$2" BASENAME="$3"
+  local OPTIONS=("${@:4}")
 
   if ! command -v mount.cifs &> /dev/null; then
     echo "Error: cifs-utils is required to mount SMB shares. Install it with:" >&2
@@ -357,7 +363,8 @@ mount_smb() {
 
   # Without credentials on the command line, use the per-server file if any
   local CRED_FILE="$HOME/.config/mnt/credentials/$SERVER.cred"
-  if [[ "$OPTIONS" != *credentials=* && "$OPTIONS" != *username=* && "$OPTIONS" != *user=* ]]; then
+  local GIVEN="${OPTIONS[*]}"
+  if [[ "$GIVEN" != *credentials=* && "$GIVEN" != *username=* && "$GIVEN" != *user=* ]]; then
     if [[ -f "$CRED_FILE" ]]; then
       OPT_LIST="$OPT_LIST,credentials=$CRED_FILE"
     else
@@ -371,7 +378,7 @@ mount_smb() {
   echo "Mounting SMB share $UNC to $MOUNTPOINT"
 
   # User-supplied -o options come last, so they win on conflicts
-  if ! do_sudo mount -t cifs -o "$OPT_LIST" $OPTIONS "$UNC" "$MOUNTPOINT"; then
+  if ! do_sudo mount -t cifs -o "$OPT_LIST" "${OPTIONS[@]}" "$UNC" "$MOUNTPOINT"; then
     echo "Failed to mount SMB share $UNC" >&2
     return 1
   fi
@@ -404,10 +411,11 @@ rclone_options() {
 }
 
 mount_rclone() {
-  local REMOTE_NAME="$1" REMOTE_PATH="$2" MOUNTPOINT="$3" BASENAME="$4" OPTIONS="$5"
+  local REMOTE_NAME="$1" REMOTE_PATH="$2" MOUNTPOINT="$3" BASENAME="$4"
+  local OPTIONS=("${@:5}")
   local RCLONE_OPTS=()
 
-  mapfile -t RCLONE_OPTS < <(rclone_options $OPTIONS)
+  mapfile -t RCLONE_OPTS < <(rclone_options "${OPTIONS[@]}")
 
   setup_mountpoint "$MOUNTPOINT" || return 1
   echo "Mounting rclone remote $REMOTE_NAME:$REMOTE_PATH to $MOUNTPOINT"
@@ -425,25 +433,25 @@ mount_rclone() {
 do_mount() {
   local SOURCE="$1"
   shift
-  local OPTIONS="$*"
+  local OPTIONS=("$@")
   local BASENAME
   BASENAME="$(basename -- "$SOURCE")"
   local MOUNTPOINT="./$BASENAME"
 
   if is_smb_source "$SOURCE"; then
-    mount_smb "$SOURCE" "$MOUNTPOINT" "$BASENAME" "$OPTIONS"
+    mount_smb "$SOURCE" "$MOUNTPOINT" "$BASENAME" "${OPTIONS[@]}"
     return
   fi
 
   if [[ -b "/dev/$SOURCE" ]]; then
-    mount_device "$SOURCE" "$MOUNTPOINT" "$BASENAME" "$OPTIONS"
+    mount_device "$SOURCE" "$MOUNTPOINT" "$BASENAME" "${OPTIONS[@]}"
     return
   fi
 
   # A directory that is its own mountpoint is a leftover (e.g. of an sshfs
   # mount that dropped), not something to bind onto itself: treat as remote.
   if [[ -d "$SOURCE" && "$(realpath "$SOURCE")" != "$(realpath -m "$MOUNTPOINT")" ]]; then
-    mount_directory "$SOURCE" "$MOUNTPOINT" "$BASENAME" "$OPTIONS"
+    mount_directory "$SOURCE" "$MOUNTPOINT" "$BASENAME" "${OPTIONS[@]}"
     return
   fi
 
@@ -457,11 +465,11 @@ do_mount() {
         mount_tar "$SOURCE" "./$BASENAME" "$BASENAME"
         ;;
       disk)
-        mount_disk_image "$SOURCE" "${BASENAME%.*}" "$OPTIONS"
+        mount_disk_image "$SOURCE" "${BASENAME%.*}" "${OPTIONS[@]}"
         ;;
       filesystem)
         BASENAME="${BASENAME%.*}"
-        mount_fs_image "$SOURCE" "./$BASENAME" "$BASENAME" "$OPTIONS"
+        mount_fs_image "$SOURCE" "./$BASENAME" "$BASENAME" "${OPTIONS[@]}"
         ;;
     esac
     return
@@ -474,14 +482,14 @@ do_mount() {
     local REMOTE_PATH="${BASH_REMATCH[2]}"
 
     if is_rclone_remote "$REMOTE_NAME"; then
-      mount_rclone "$REMOTE_NAME" "${REMOTE_PATH:-/}" "./$REMOTE_NAME" "$REMOTE_NAME" "$OPTIONS"
+      mount_rclone "$REMOTE_NAME" "${REMOTE_PATH:-/}" "./$REMOTE_NAME" "$REMOTE_NAME" "${OPTIONS[@]}"
     else
-      mount_ssh "$REMOTE_NAME" "$REMOTE_PATH" "./$REMOTE_NAME" "$REMOTE_NAME" "$OPTIONS"
+      mount_ssh "$REMOTE_NAME" "$REMOTE_PATH" "./$REMOTE_NAME" "$REMOTE_NAME" "${OPTIONS[@]}"
     fi
     return
   fi
 
-  mount_ssh "$SOURCE" "" "$MOUNTPOINT" "$BASENAME" "$OPTIONS"
+  mount_ssh "$SOURCE" "" "$MOUNTPOINT" "$BASENAME" "${OPTIONS[@]}"
 }
 
 # ---- Unmount ----

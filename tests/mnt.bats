@@ -130,6 +130,13 @@ load test_helper
   [[ "$output" != *rclone* ]]
 }
 
+@test "an option with spaces or wildcards reaches the mount command as given" {
+  touch somefile
+  run "$MNT" user@host.invalid:/etc -o 'ssh_command=ssh -F *'
+  [ "$status" -eq 0 ]
+  called '^sshfs -o ssh_command=ssh -F \* user@host.invalid:/etc ./user@host.invalid$'
+}
+
 @test "rclone remote: ro becomes --read-only, other options pass through" {
   run "$MNT" gdrive: -o ro,allow_other -v
   [ "$status" -eq 0 ]
